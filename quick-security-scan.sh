@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 
 # ==========================================================
-# Linux Server Security Scan 2.0
+# Linux Server Security Scan 2.0 (security fixes)
 # Debian / Ubuntu 通用的极轻量服务器安全快速检测
 # ==========================================================
 
 set -u
 set -o pipefail
 
-VERSION="2.0"
+VERSION="2.0.1"
 FULL=0
 QUIET=0
 WARNINGS=0
@@ -66,6 +66,71 @@ ok() { [ "$QUIET" -eq 1 ] || echo -e "${GREEN}[OK]${RESET} $*"; }
 section() { [ "$QUIET" -eq 1 ] || { echo; echo "===== $* ====="; }; }
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 
+# 允许使用 ID_LIKE 中的 debian/ubuntu 识别衍生发行版。
+# 保持为独立函数，以便无需 root 权限即可执行回归测试。
+is_supported_os() {
+    local os_id="$1" os_id_like="$2" family
+    case "$os_id" in
+        debian|ubuntu|linuxmint|pop|kali|raspbian) return 0 ;;
+    esac
+    for family in $os_id_like; do
+        case "$family" in
+            debian|ubuntu) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# 检查文件属主及不安全权限位。第二个参数是八进制禁止位掩码：
+# /etc/passwd、/etc/group: 禁止特殊位、所有执行位、组写、其他用户写 (7133)。
+# /etc/shadow、/etc/gshadow: 允许受限组读，禁止所有执行位、组写、其他用户访问及特殊位 (7137)。
+check_sensitive_file() {
+    local file="$1" forbidden="$2" group_policy="${3:-}" metadata mode owner group
+    if [ ! -e "$file" ]; then
+        warn "$file 不存在，未能完成权限检查"
+        return 0
+    fi
+    if ! metadata="$(stat -Lc '%a %u %G' -- "$file" 2>/dev/null)"; then
+        warn "$file 元数据读取失败，未能完成权限检查"
+        return 0
+    fi
+    read -r mode owner group <<< "$metadata"
+    if [[ ! "$mode" =~ ^[0-7]{3,4}$ ]] || [[ ! "$owner" =~ ^[0-9]+$ ]]; then
+        warn "$file 元数据格式异常: $metadata"
+        return 0
+    fi
+    if [ "$owner" != "0" ]; then
+        critical "$file 文件属主不是 root (UID=$owner)"
+    fi
+    if (( (8#$mode & 8#$forbidden) != 0 )); then
+        warn "$file 权限不安全: $mode (禁止权限位掩码: $forbidden)"
+    else
+        ok "$file 权限符合基本策略: $mode"
+    fi
+    # shadow/gshadow 使用组读权限时，只接受 root 或 shadow 组。
+    if [ "$group_policy" = "shadow" ] && (( (8#$mode & 8#40) != 0 )); then
+        case "$group" in
+            root|shadow) ;;
+            *) warn "$file 允许组读取，但所属组为 $group（应为 root 或 shadow）" ;;
+        esac
+    fi
+}
+
+# root 的 authorized_keys 始终告警，以保留审计信号；同时报告当前 SSH 策略供人工判断。
+# 不输出任何密钥正文，忽略空行和纯注释行。
+check_root_authorized_keys() {
+    local file="$1" root_login="$2" count
+    if [ ! -f "$file" ]; then
+        return 0
+    fi
+    count="$(grep -cEv '^[[:space:]]*(#|$)' "$file" 2>/dev/null || true)"
+    count="${count:-0}"
+    if [ "$count" -gt 0 ]; then
+        info "root : $count authorized key(s)"
+        warn "root 存在 $count 个 SSH authorized key(s)，PermitRootLogin=${root_login}，请核查"
+    fi
+}
+
 echo
 echo "=============================================="
 echo " Linux Server Security Scan $VERSION"
@@ -75,18 +140,21 @@ START_TIME="$(date '+%Y-%m-%d %H:%M:%S')"
 OS_ID="unknown"
 OS_NAME="unknown"
 OS_VERSION="unknown"
+OS_ID_LIKE=""
 
 if [ -r /etc/os-release ]; then
     . /etc/os-release
     OS_ID="${ID:-unknown}"
+    OS_ID_LIKE="${ID_LIKE:-}"
     OS_NAME="${PRETTY_NAME:-${NAME:-unknown}}"
     OS_VERSION="${VERSION_ID:-unknown}"
 fi
 
-case "$OS_ID" in
-    debian|ubuntu|linuxmint|pop|kali|raspbian) info "支持的 Debian 系统: $OS_NAME" ;;
-    *) warn "未识别为 Debian/Ubuntu 系统: $OS_NAME" ;;
-esac
+if is_supported_os "$OS_ID" "$OS_ID_LIKE"; then
+    info "支持的 Debian/Ubuntu 系统: $OS_NAME"
+else
+    warn "未识别为 Debian/Ubuntu 系统: $OS_NAME"
+fi
 
 section "SYSTEM"
 info "OS     : $OS_NAME"
@@ -107,26 +175,18 @@ done < /etc/passwd
 [ "$UID0_FOUND" -eq 1 ] && ok "UID 0 账户正常"
 
 section "SENSITIVE FILE PERMISSIONS"
-check_not_world_writable() {
-    local file="$1"
-    [ -e "$file" ] || return 0
-    local mode
-    mode="$(stat -c '%a' "$file" 2>/dev/null || echo unknown)"
-    case "$mode" in
-        *[2367]) warn "$file 对其他用户可写: $mode" ;;
-        *) info "$file : $mode" ;;
-    esac
-}
-check_not_world_writable /etc/passwd
-check_not_world_writable /etc/group
-check_not_world_writable /etc/shadow
-check_not_world_writable /etc/gshadow
+check_sensitive_file /etc/passwd 7133
+check_sensitive_file /etc/group 7133
+check_sensitive_file /etc/shadow 7137 shadow
+check_sensitive_file /etc/gshadow 7137 shadow
 
 section "SSH"
+ROOT_LOGIN="unknown"
 if command_exists sshd; then
     SSHD_CONFIG="$(sshd -T 2>/dev/null || true)"
     if [ -n "$SSHD_CONFIG" ]; then
         ROOT_LOGIN="$(awk '$1=="permitrootlogin"{print $2; exit}' <<< "$SSHD_CONFIG")"
+        ROOT_LOGIN="${ROOT_LOGIN:-unknown}"
         PASSWORD_AUTH="$(awk '$1=="passwordauthentication"{print $2; exit}' <<< "$SSHD_CONFIG")"
         PUBKEY_AUTH="$(awk '$1=="pubkeyauthentication"{print $2; exit}' <<< "$SSHD_CONFIG")"
         info "PermitRootLogin       : ${ROOT_LOGIN:-unknown}"
@@ -218,13 +278,24 @@ section "SSH AUTHORIZED KEYS"
 while IFS=: read -r user _ uid _ _ home _; do
     [ -d "$home" ] || continue
     [ -f "$home/.ssh/authorized_keys" ] || continue
-    KEY_COUNT="$(grep -cve '^[[:space:]]*$' "$home/.ssh/authorized_keys" 2>/dev/null || true)"
+    if [ "$user" = "root" ]; then
+        check_root_authorized_keys "$home/.ssh/authorized_keys" "$ROOT_LOGIN"
+        continue
+    fi
+    KEY_COUNT="$(grep -cEv '^[[:space:]]*(#|$)' "$home/.ssh/authorized_keys" 2>/dev/null || true)"
     KEY_COUNT="${KEY_COUNT:-0}"
     [ "$KEY_COUNT" -gt 0 ] && info "$user : $KEY_COUNT authorized key(s)"
 done < /etc/passwd
 
 section "USER ACCOUNTS"
 awk -F: '$3 >= 1000 && $3 < 60000 {print $1 ":" $3 ":" $6}' /etc/passwd
+
+section "RECENT USER DATABASE CHANGES"
+for file in /etc/passwd /etc/shadow /etc/group; do
+    if [ -f "$file" ]; then
+        info "$file modified: $(stat -c '%y' "$file" 2>/dev/null)"
+    fi
+done
 
 section "CRON"
 for file in /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/*; do
