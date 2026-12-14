@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         随身播 2 · Android 增强播放器
 // @namespace    local.pocketplayer.android.v2
-// @version      3.0.0
+// @version      3.0.1
 // @description  实验性本地英语/日语 AI 字幕、模型管理、可选在线翻译、音频播放器、定时暂停、网页音视频接管与选源、触屏手势、续播、字幕导入、音轨与 HLS 画质切换、下一集识别、下载与非 DRM 录制。基于用户提供的 Mobile Universal Video Player 1.5.2 修改。
 // @author       Gemini (原版) / ChatGPT (改版)
 // @updateURL    https://raw.githubusercontent.com/KIIOP/AIGPT/main/PocketPlayer/PocketPlayer-2.0.user.js
@@ -1138,37 +1138,113 @@
       job.abort=()=>{job.cancelled=true;reject(Error('已取消'));try{req?.abort();}catch(_){}};
     });
   }
+  let lastModelStatus=null;
+  const mbAI=n=>(n/1000000).toFixed(2)+' MB';
+  function meterAI(id) {
+    return el('div',{className:'model-meter',id},[
+      el('span',{id:id+'-text'}),el('progress',{id:id+'-bar',max:100,'aria-label':'当前文件下载进度'})
+    ]);
+  }
+  function drawAI(j) {
+    if (!j || j!==jobAI || j.deleting) return;
+    const elapsed=Math.floor((Date.now()-j.start)/1000);
+    const idle=Math.floor((Date.now()-j.last)/1000);
+    const pct=j.total>0?Math.min(100,Math.floor(j.loaded*100/j.total)):null;
+    const suffix=pct===null?'':(' · '+pct+'%');
+    const wait=idle>=8?' · '+idle+' 秒未收到进度':'';
+    const title=j.model.title+' · 文件 '+j.index+'/'+filesAI.length;
+    const line=title+' · '+j.phase+suffix+' · '+elapsed+' 秒'+wait;
+    for (const id of ['ai-pinned','ai-current']) {
+      const text=shadow.getElementById(id+'-text'),bar=shadow.getElementById(id+'-bar');
+      if (!text || !bar) continue;
+      text.textContent=line+(id==='ai-current'?'\n'+j.file+'\n本文件 '+mbAI(j.loaded)+(j.total?' / '+mbAI(j.total):'')+' · 已缓存 '+mbAI(j.saved):'');
+      if(pct===null)bar.removeAttribute('value');else bar.setAttribute('value',String(pct));
+    }
+    ui.modelBadge.textContent='↓ '+title+suffix;
+  }
+  async function getModelBytes(j,url) {
+    const update=(loaded,total)=>{
+      if (j.cancelled || jobAI!==j) return;
+      if (loaded>j.loaded) j.last=Date.now();
+      j.loaded=loaded;j.total=total;
+      if (Date.now()-j.paint>160) {j.paint=Date.now();drawAI(j);}
+    };
+    // 匿名跨域请求可能没有中间进度。优先在允许跨域读取时按数据块计数。
+    if (typeof fetch==='function' && typeof AbortController==='function') {
+      const controller=new AbortController();
+      j.abort=()=>{j.cancelled=true;controller.abort();};
+      const timer=setTimeout(()=>controller.abort(),300000);
+      try {
+        const res=await fetch(url,{credentials:'omit',referrerPolicy:'no-referrer',signal:controller.signal});
+        if (!res.ok) throw Error('HTTP '+res.status);
+        if (res.body?.getReader) {
+          const reader=res.body.getReader(), parts=[];
+          const total=res.headers.get('content-encoding')?0:Number(res.headers.get('content-length'))||0;
+          let n=0;
+          while(true){
+            const {done,value}=await reader.read();
+            if(done) break;
+            n+=value.byteLength;parts.push(value);update(n,total);
+          }
+          if(total && n!==total)throw Error('文件传输不完整');
+          return await new Blob(parts).arrayBuffer();
+        }
+        return await res.arrayBuffer();
+      } catch(e) {
+        if(j.cancelled || j.loaded || controller.signal.aborted || /^HTTP /.test(e.message))throw e;
+        controller.abort();
+      } finally {clearTimeout(timer);}
+    }
+    j.phase='油猴下载中';drawAI(j);
+    const timeout=setTimeout(()=>{if(jobAI===j && !j.cancelled){j.timeout=true;j.abort?.();}},300000);
+    try {
+      return await requestAI({url,responseType:'arraybuffer',timeout:300000,
+        onprogress:e=>update(Number(e.loaded)||0,Number(e.total)||0)},j);
+    } finally {clearTimeout(timeout);}
+  }
   async function downloadAI(m) {
-    if (jobAI) return;
-    const job = jobAI = {model:m};
-    noteAI('检查本地缓存…');refreshAI();
+    if(jobAI)return;
+    const now=Date.now();
+    const j=jobAI={model:m,index:1,loaded:0,total:0,saved:0,start:now,last:now,paint:0,phase:'检查缓存',file:''};
+    lastModelStatus=null;
+    noteAI('检查本地缓存…');refreshAI();drawAI(j);
+    const beat=()=>{if(j===jobAI){drawAI(j);j.tick=setTimeout(beat,1000);}};
+    beat();
     try {
       await inventoryAI(m);
-      const cache = await caches.open(cacheID(m));
-      for (const [i,file] of filesAI.entries()) {
-        if (job.cancelled) break;
-        const url=modelBase(m)+file;
-        if (await cache.match(url)) continue;
-        const label=m.title+' · '+(i+1)+'/'+filesAI.length;
-        noteAI(label+' 正在下载');
-        const bytes=await requestAI({url,responseType:'arraybuffer',timeout:300000,
-          onprogress:e=>{if (!job.cancelled && job===jobAI) noteAI(label+' · '+(e.loaded/1048576).toFixed(1)+' MB');}},job);
-        if (job.cancelled) break;
-        if (file.endsWith('.json')) JSON.parse(new TextDecoder().decode(bytes));
-        else if (!bytes || bytes.byteLength<1000000 || new Uint8Array(bytes)[0]===60) throw Error('模型文件不完整');
+      const cache=await caches.open(cacheID(m));
+      for(const [i,file] of filesAI.entries()) {
+        if(j.cancelled)break;
+        const url=modelBase(m)+file, cached=await cache.match(url);
+        if(j.cancelled)break;
+        if(cached){j.saved+=Number(cached.headers?.get('content-length'))||0;continue;}
+        Object.assign(j,{index:i+1,file,phase:'下载中',loaded:0,total:0,last:Date.now(),abort:null});
+        drawAI(j);
+        const bytes=await getModelBytes(j,url);
+        if(j.cancelled)break;
+        if(file.endsWith('.json'))JSON.parse(new TextDecoder().decode(bytes));
+        else if(!bytes || bytes.byteLength<1000000 || new Uint8Array(bytes)[0]===60)throw Error('模型文件不完整');
+        j.loaded=j.total=bytes.byteLength;j.phase='写入缓存';j.last=Date.now();drawAI(j);
         const type=file.endsWith('.json')?'application/json':'application/octet-stream';
         await cache.put(url,new Response(bytes,{headers:{'Content-Type':type,'Content-Length':String(bytes.byteLength)}}));
+        j.saved+=bytes.byteLength;
       }
-      if (!job.cancelled && await inventoryAI(m)!==filesAI.length) throw Error('缓存不完整，请检查可用空间');
-      noteAI(job.cancelled?'下载已取消，已完成文件可复用':m.title+' 已下载，点击“启用”开始识别');
-    } catch(e) {noteAI(job.cancelled?'下载已取消':'下载失败 · '+e.message);}
-    finally {jobAI=null;refreshAI();}
+      if(!j.cancelled && await inventoryAI(m)!==filesAI.length)throw Error('缓存不完整，请检查可用空间');
+      j.result='下载完成 · '+mbAI(j.saved)+' · 点击启用';
+    } catch(e) {j.result='下载失败 · '+(j.file||'缓存')+' · '+e.message;}
+    finally {
+      clearTimeout(j.tick);
+      if(j.cancelled)j.result=j.timeout?'下载超时，请重试':'下载已取消，已完成的文件可复用';
+      lastModelStatus={model:m,text:j.result};
+      jobAI=null;ui.modelBadge.hidden=true;
+      noteAI(m.title+' · '+j.result);refreshAI();showToast(aiMessage,3200);
+    }
   }
   async function removeAI(m) {
     if (jobAI || !window.confirm('删除本站的 '+m.title+' 模型文件？')) return;
     if (runAI?.model===m) stopAI();
     const job=jobAI={model:m,deleting:true};
-    try {await caches.delete(cacheID(m));noteAI(m.title+' 已删除');}
+    try {await caches.delete(cacheID(m));if(lastModelStatus?.model===m) lastModelStatus=null;noteAI(m.title+' 已删除');}
     catch (_) {noteAI('删除失败，请检查浏览器存储权限');}
     finally {if(job===jobAI)jobAI=null;refreshAI();}
   }
@@ -1217,6 +1293,15 @@
     } catch (_) {return '';}
   }
   async function translateAI(text,r,job) {
+    if (r.translator==='edge') {
+      // Microsoft Edge 免 Key 文本接口（非 Azure 订阅，参考 plainheart/bing-translate-api #49）。
+      const url='https://edge.microsoft.com/translate/translatetext?from='+encodeURIComponent(r.lang)+'&to=zh-Hans&isEnterpriseClient=false';
+      const data=await requestAI({url,method:'POST',redirect:'error',responseType:'json',timeout:15000,
+        headers:{'Content-Type':'application/json'},data:JSON.stringify([text])},job);
+      const translated=data?.[0]?.translations?.[0]?.text;
+      if(typeof translated!=='string'||!translated.trim()) throw Error('微软翻译未返回译文');
+      return translated.trim();
+    }
     if (r.translator==='free') {
       const pieces=[];
       let part='';
@@ -1379,7 +1464,7 @@
     }
     if (subs && translator==='off') {showToast('请选择翻译服务');return;}
     if (translator==='chat' && (!endpointAI || !chatModel)) {showToast('请先保存接口地址和模型名');return;}
-    const host=translator==='free'?'api.mymemory.translated.net':translator==='chat'?new URL(endpointAI).host:'';
+    const host=translator==='edge'?'edge.microsoft.com':translator==='free'?'api.mymemory.translated.net':translator==='chat'?new URL(endpointAI).host:'';
     if(host && !window.confirm('本次将当前媒体的字幕文本发送至 '+host+' 翻译，可能受额度限制或计费。不会发送原始音视频。继续？'))return;
     stopAI();
     const r=runAI={model:m,subs,lang:langAI,translator,endpoint:endpointAI,secret:secretAI,chat:chatModel,
@@ -1436,10 +1521,11 @@
       if(id==='ja' && modelAI.id.endsWith('.en'))modelAI=MODELS[0];
       refreshAI();
     },langAI===id))));
-    add(title('翻译为简体中文'),row(...[['off','仅原文'],['free','免 Key'],['chat','兼容 API']].map(([id,label])=>btn(label,()=>{
+    add(title('翻译为简体中文'),row(...[['off','仅原文'],['edge','微软 Edge · 免 Key'],['free','MyMemory'],['chat','兼容 API']].map(([id,label])=>btn(label,()=>{
       if(translator===id)return;
       stopAI();translator=id;refreshAI();
     },translator===id))));
+    if(translator==='edge') add(note('微软 Edge 免 Key · 实验接口，可能限流或变更。仅提交字幕文字，失败时保留原文。'));
     if(translator==='free') add(note('MyMemory · 匿名额度约 5000 字符/天。开启后只发送字幕文本，额度用完显示原文。'));
     if(translator==='chat') {
       const field=(hint,value,type='text')=>{
@@ -1464,15 +1550,18 @@
       const name=el('a',{href:modelURL(m),target:'_blank',rel:'noopener noreferrer',className:'ai-link',text:m.title+' ↗'});
       const info=note(m.langs+' · '+m.size+' · 检查中');
       const actions=row();
-      c.appendChild(el('div',{className:'setting-block'},[name,info,actions]));
+      const card=el('div',{className:'setting-block'},[name,info]);
+      if(jobAI?.model===m && !jobAI.deleting) {
+        card.appendChild(meterAI('ai-current'));
+        actions.appendChild(btn('取消下载',()=>{if(jobAI?.model===m){jobAI.cancelled=true;jobAI.abort?.();}}));
+      } else if(lastModelStatus?.model===m) card.appendChild(note(lastModelStatus.text));
+      card.appendChild(actions);c.appendChild(card);
+      drawAI(jobAI);
       inventoryAI(m).then(count=>{
         const complete=count===filesAI.length;
         const active=runAI?.model===m;
         info.textContent=m.langs+' · '+m.size+' · '+(active?'已启用':complete?'已下载':count?count+'/'+filesAI.length+' 个文件':'未下载');
-        if(jobAI?.model===m) {
-          if(!jobAI.deleting)actions.appendChild(btn('取消下载',()=>{if(jobAI?.model===m){jobAI.cancelled=true;jobAI.abort?.();}}));
-          return;
-        }
+        if(jobAI?.model===m) return;
         if(complete) actions.appendChild(btn(active?'停用':runAI?'切换并启用':'启用',()=>active?stopAI():startAI(m),true));
         else if(!jobAI)actions.appendChild(btn(count?'继续下载':'下载',()=>downloadAI(m),m===modelAI));
         if(count && !jobAI)actions.appendChild(btn('删除',()=>removeAI(m)));
@@ -2109,6 +2198,11 @@
       @media(max-width:360px){.top-bar .title-wrap{display:none}.top-bar{justify-content:space-between}}
       .ai-words {white-space:pre-line;color:var(--mint);font-size:15px;line-height:1.55;max-height:16vh;overflow:auto;margin-top:9px;overflow-wrap:anywhere}
       .ai-words:empty,.ai-subs .caption-line:not(.ai-line) {display:none}
+      .drawer-header.model-busy {flex-wrap:wrap;gap:5px}
+      .model-meter {width:100%;display:grid;gap:6px;font-size:12px;line-height:1.55;color:var(--mint);white-space:pre-line;overflow-wrap:anywhere}
+      .model-meter progress {width:100%;height:8px;accent-color:var(--mint)}
+      .model-badge {position:absolute;top:76px;right:12px;z-index:26;padding:9px 12px;border:1px solid #8af2d444;border-radius:15px;background:#092624ef;color:var(--mint);font-size:12px}
+      .model-badge[hidden],.locked .model-badge {display:none}
       .ai-status {padding:12px;background:#193932;color:var(--mint);border-radius:12px;overflow-wrap:anywhere;font-size:14px}
       .ai-link {font-weight:600;font-size:15px;color:var(--mint);text-decoration:none}
       .caption-line.ai-line {font-size:clamp(16px,2.7vw,26px);z-index:9}
@@ -2168,6 +2262,7 @@
     const gestureLayer = el('div', { className: 'gesture-layer', id: 'gesture-layer' });
     const speedPill = el('div', { className: 'speed-pill', id: 'speed-pill', text: '⏩ 2.0x 快进中' });
     const centerHud = el('div', { className: 'center-hud', id: 'center-hud' });
+    const modelBadge=el('button',{className:'model-badge',hidden:'',onClick:()=>openDrawer('ai')});
     const toast = el('div', { className: 'toast', id: 'toast' });
     const btnLock = el('button', { className: 'lock-btn-side', id: 'btn-lock', title: '锁定屏幕', text: '🔓' });
 
@@ -2235,7 +2330,7 @@
       gestureLayer, audioUI.panel, captionLine, aiLine,
       speedPill,
       centerHud,
-      toast,
+      toast,modelBadge,
       btnLock,
       topBar,
       bottomBar,
@@ -2247,7 +2342,7 @@
     shadow.appendChild(overlayEl);
 
     ui = {
-      fCount, captionLine, aiLine,
+      fCount, captionLine, aiLine, modelBadge,
       brightnessMask,
       gestureLayer,
       speedPill,
@@ -4457,6 +4552,7 @@
 
   function closeDrawer() {
     drawerOpenTab = null;
+    ui.modelBadge.hidden=!jobAI || !!jobAI.deleting;
     ui.drawerBackdrop.classList.remove('open');
     scheduleHudHide();
   }
@@ -4465,6 +4561,7 @@
     if (screenLocked) return;
     const oldScroll = drawerOpenTab === tab ? ui.drawerContent.scrollTop : 0;
     drawerOpenTab = tab;
+    ui.modelBadge.hidden=true;
     if (timers.hud !== null) { clearTimeout(timers.hud); timers.hud = null; }
     ui.drawerBackdrop.classList.add('open');
     const c = ui.drawerContent;
@@ -4477,7 +4574,9 @@
       ]);
 
     if (tab === 'ai') {
-      c.appendChild(makeHeader('AI 字幕 · 实验版'));
+      const head=makeHeader('AI 字幕 · 实验版');
+      if(jobAI && !jobAI.deleting){head.classList.add('model-busy');head.appendChild(meterAI('ai-pinned'));}
+      c.appendChild(head);
       panelAI(c);
     } else if (tab === 'tracks') {
       c.appendChild(makeHeader(listening?'音轨选择':'字幕、音轨与画质'));
