@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         随身播 2 · Android 增强播放器
 // @namespace    local.pocketplayer.android.v2
-// @version      3.0.2
-// @description  实验性本地英语/日语 AI 字幕、模型管理、可选在线翻译、音频播放器、定时暂停、网页音视频接管与选源、触屏手势、续播、字幕导入、音轨与 HLS 画质切换、下一集识别、下载与非 DRM 录制。基于用户提供的 Mobile Universal Video Player 1.5.2 修改。
+// @version      3.1.0
+// @description  YouTube CC 与网页字幕双语翻译、实验性本地英语/日语 AI 字幕、模型管理、可选在线翻译、音频播放器、定时暂停、网页音视频接管与选源、触屏手势、续播、字幕导入、音轨与 HLS 画质切换、下一集识别、下载与非 DRM 录制。基于用户提供的 Mobile Universal Video Player 1.5.2 修改。
 // @author       Gemini (原版) / ChatGPT (改版)
 // @updateURL    https://raw.githubusercontent.com/KIIOP/AIGPT/main/PocketPlayer/PocketPlayer-2.0.user.js
 // @downloadURL  https://raw.githubusercontent.com/KIIOP/AIGPT/main/PocketPlayer/PocketPlayer-2.0.user.js
@@ -1454,7 +1454,7 @@
   }
   function sendLine(r,src) {
     if (r!==runAI || src===r.line) return;
-    if (!src) r.want='';
+    r.want='';
     r.line=src;
     clearTimeout(r.hide);
     if (!r.subs && src) r.hide=setTimeout(()=>sendLine(r,''),9000);
@@ -1484,6 +1484,7 @@
   }
   function resetAI() {
     const r=runAI;if (!r) return;
+    r.pending='';r.ticks=r.stable=0;
     r.epoch++;r.energy=0;r.quiet=0;r.samples=0;r.queue=null;r.want='';
     r.request?.abort?.();
     sendLine(r,'');
@@ -1559,15 +1560,43 @@
     if (r.track) r.track.onended=()=>{if(runAI===r)failAI(r,'音轨已结束，请重新启用识别');};
     r.ctx.resume().catch(()=>failAI(r,'浏览器未允许音频处理，请先播放再启用'));
   }
+  // 影片已移入随身播，CC 仍由原页面播放器渲染。只读取该播放器的字幕节点。
+  function youtubeCC(v) {
+    if (!/(^|\.)youtube(?:-nocookie)?\.com$/i.test(location.hostname) || hijackedBackup?.el!==v) return null;
+    return hijackedBackup.parent?.closest?.('#movie_player,.html5-video-player,#player-container-id,ytm-player') || null;
+  }
+  function ccText(root) {
+    if (!root?.isConnected || root.querySelector('.ytp-subtitles-button[aria-pressed="false"]')) return '';
+    const lines=root.querySelectorAll('.ytp-caption-window-container .caption-visual-line');
+    const segments=node=>Array.from(node.querySelectorAll('.ytp-caption-segment'),s=>s.textContent).join('').trim();
+    return (lines.length?Array.from(lines,segments).filter(Boolean).join('\n'):segments(root)).slice(0,1500);
+  }
   function pollSubs(r) {
     if (r!==runAI) return;
-    let text='';
-    if (captions?.on) text=ui.captionLine.textContent;
-    else {
-      const t=textChoices(r.v).find(t=>t.mode==='showing');
-      text=Array.from(t?.activeCues||[]).map(c=>c.text||'').join('\n').replace(/<[^<>]{1,100}>/g,'');
+    const t=textChoices(r.v).find(t=>t.mode==='showing');
+    let text=captions?.on ? ui.captionLine.textContent :
+      Array.from(t?.activeCues||[]).map(c=>c.text||'').join('\n').replace(/<[^<>]{1,100}>/g,'');
+    text=text.trim().slice(0,1500);
+    if (r.cc && !captions?.on && !text) {
+      if (!r.cc.isConnected || location.href.split('#')[0]!==r.page) return stopAI('页面已切换，请重新选择字幕');
+      text=ccText(r.cc);
+      if (!text && !r.seen && ++r.emptyTicks===45) {
+        noteAI('暂未读到字幕，请确认原网页已开启 CC');
+        showToast(aiMessage,3500);
+      }
+      if (text && !r.seen) {r.seen=true;noteAI('YouTube CC · 双语字幕');}
+      // 自动字幕逐词增长。短暂停顿或连续更新约一秒后才请求翻译。
+      if (text && text!==r.line && r.translator!=='off' && !r.translations.has(text)) {
+        r.ticks++;
+        if (text!==r.pending) {r.pending=text;r.stable=0;}
+        if (++r.stable<3 && r.ticks<6) {
+          r.poll=setTimeout(()=>pollSubs(r),180);
+          return;
+        }
+      }
     }
-    sendLine(r,text.trim().slice(0,1500));
+    r.pending='';r.stable=r.ticks=0;
+    sendLine(r,text);
     r.poll=setTimeout(()=>pollSubs(r),180);
   }
   async function startAI(m,subs=false) {
@@ -1575,9 +1604,11 @@
     if (m && jobAI?.model===m) {showToast('请等待模型操作完成');return;}
     if (m?.id.endsWith('.en') && langAI==='ja') {showToast('日语请选择多语言模型');return;}
     if (!subs && !listening && (captions?.on || textChoices(activeVideo).some(t=>t.mode==='showing'))) {
-      showToast('请先关闭已有字幕，或选“只翻译已选字幕”');return;
+      showToast('请先关闭已有字幕，或选“翻译现有字幕”');return;
     }
-    if (subs && (listening || !(captions?.on || textChoices(activeVideo).some(t=>t.mode==='showing')))) {
+    const cc=subs && youtubeCC(activeVideo);
+    const track=subs && textChoices(activeVideo).find(t=>t.mode==='showing');
+    if (subs && (listening || !(captions?.on || track || cc))) {
       showToast('先在音画中选中字幕或导入字幕文件');return;
     }
     if (subs && translator==='off') {showToast('请选择翻译服务');return;}
@@ -1590,7 +1621,11 @@
     if(m)modelAI=m;
     if (subs) {
       overlayEl.classList.add('ai-subs');
-      noteAI('已有字幕翻译中');pollSubs(r);closeDrawer();return;
+      const code=!captions?.on && track?.language?.split('-')[0].toLowerCase();
+      r.lang=code && /^[a-z]{2,3}$/.test(code) && code!=='und' ? code : translator==='edge'?'':langAI;
+      Object.assign(r,{cc,page:location.href.split('#')[0],emptyTicks:0,ticks:0});
+      noteAI(cc && !track && !captions?.on?'等待 YouTube CC 字幕…':'已有字幕翻译中');
+      showToast(aiMessage);pollSubs(r);closeDrawer();return;
     }
     try {
       noteAI('正在准备语音识别…');
@@ -1638,7 +1673,13 @@
           noteAI('接口已配置 · '+new URL(next).host);refreshAI();
         },true),btn('清除',()=>{stopAI();endpointAI=chatModel=secretAI='';noteAI('接口已清除');refreshAI();})));
     }
-    if(translator!=='off')add(btn('只翻译已选字幕 · 无需模型',()=>startAI(null,true)));
+    add(title('网页字幕 · 无需语音模型'));
+    if(youtubeCC(activeVideo))add(note('先在 YouTube 开启 CC 并选好语言。支持可读取的自动生成字幕和人工字幕。'));
+    else add(note('先在音画中选择字幕轨，或导入 SRT / VTT 文件。'));
+    if(translator!=='off'){
+      add(btn('翻译现有字幕 · 显示双语',()=>startAI(null,true),true));
+      add(note(translator==='free'?'MyMemory 使用字幕轨语言，未知时使用上方原声语言。':'使用字幕轨语言或自动判断原文语言，翻译为简体中文。'));
+    }else add(note('请在上方选择翻译服务。'));
     add(title('本地识别模型'),note('首次使用建议 Wi-Fi 下载。缓存仅限当前网站，清除网站数据会移除模型。启动时还需从 jsDelivr 载入运行库。'));
     for(const m of MODELS) {
       const name=el('a',{href:modelURL(m),target:'_blank',rel:'noopener noreferrer',className:'ai-link',text:m.title+' ↗'});
