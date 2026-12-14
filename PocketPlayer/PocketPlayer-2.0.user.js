@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         随身播 2 · Android 增强播放器
 // @namespace    local.pocketplayer.android.v2
-// @version      3.0.1
+// @version      3.0.2
 // @description  实验性本地英语/日语 AI 字幕、模型管理、可选在线翻译、音频播放器、定时暂停、网页音视频接管与选源、触屏手势、续播、字幕导入、音轨与 HLS 画质切换、下一集识别、下载与非 DRM 录制。基于用户提供的 Mobile Universal Video Player 1.5.2 修改。
 // @author       Gemini (原版) / ChatGPT (改版)
 // @updateURL    https://raw.githubusercontent.com/KIIOP/AIGPT/main/PocketPlayer/PocketPlayer-2.0.user.js
@@ -1281,6 +1281,120 @@
       } catch(e){self.postMessage({error:String(e.message||e).slice(0,125)});}
     };
   }
+  // 策略仅在构造本脚本的 Worker 时接受刚生成的唯一 URL，不注册默认策略。
+  let workerPolicy=null, pendingWorkerURL=null;
+  function makeSpeechWorker(r) {
+    const tt=window.trustedTypes;
+    r.blob=URL.createObjectURL(new Blob(['('+speechWorker.toString()+')();'],{type:'text/javascript'}));
+    let url=r.blob;
+    if (tt?.createPolicy) {
+      if (!workerPolicy) {
+        workerPolicy=tt.createPolicy('pocketplayer-speech-worker',{
+          createScriptURL(value) {
+            if (!pendingWorkerURL || value!==pendingWorkerURL || !value.startsWith('blob:')) throw TypeError('无效的识别线程地址');
+            return value;
+          }
+        });
+      }
+      pendingWorkerURL=r.blob;
+      try {url=workerPolicy.createScriptURL(r.blob);}
+      finally {pendingWorkerURL=null;}
+    }
+    return new Worker(url,{type:'module'});
+  }
+  function releaseWorker(r) {
+    clearTimeout(r.deadline);
+    const old=r.worker;r.worker=null;
+    if(old){old.onmessage=old.onerror=null;old.terminate();}
+    if(r.blob){URL.revokeObjectURL(r.blob);r.blob=null;}
+  }
+  // 页面禁止独立线程时，单线程 WASM 从自己的缓存读取模型，不替换页面 fetch。
+  async function inlineRecognizer(m,lang) {
+    const {pipeline,env}=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2/dist/transformers.min.js');
+    env.allowLocalModels=false;
+    env.useBrowserCache=false;
+    env.useFSCache=false;
+    env.useCustomCache=true;
+    env.customCache={
+      async match(key) {
+        const url=String(key?.url || key);
+        const model=MODELS.find(x=>url.startsWith(modelBase(x)));
+        if(!model)return undefined;
+        const cache=await caches.open(cacheID(model));
+        return (await cache.match(url)) || new Response(null,{status:404});
+      },
+      async put(){}
+    };
+    env.backends.onnx.wasm.numThreads=1;
+    env.backends.onnx.wasm.proxy=false;
+    env.backends.onnx.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2/dist/';
+    const options=m.id.endsWith('.en')?{}:{language:lang==='ja'?'japanese':'english',task:'transcribe'};
+    const pipe=await pipeline('automatic-speech-recognition','Xenova/'+m.id,{device:'wasm',dtype:'q8'});
+    return {
+      async recognize(pcm) {
+        const out=await pipe(pcm,{...options,max_new_tokens:96,do_sample:false});
+        return String(out.text||'').trim();
+      },
+      dispose:()=>pipe.dispose()
+    };
+  }
+  function speechResult(r,data) {
+    if(runAI!==r)return;
+    if(data.ready) {
+      clearTimeout(r.deadline);
+      if(r.processor)return;
+      try {
+        r.buffer=new Float32Array(80000);
+        r.processor=r.ctx.createScriptProcessor(4096,1,1);
+        r.processor.onaudioprocess=e=>readSamples(r,e.inputBuffer);
+        r.source.connect(r.processor);
+        r.processor.connect(r.ctx.destination);
+        noteAI(r.model.title+' · '+(r.inline?'兼容模式':'独立线程')+' · '+(r.lang==='en'?'英语':'日语')+'识别中');
+        showToast(aiMessage);refreshAI();
+      }catch(_){failAI(r,'当前浏览器不支持音频处理');}
+      return;
+    }
+    r.busy=false;
+    if(data.epoch===r.epoch && data.text)sendLine(r,data.text);
+    const next=r.queue;r.queue=null;queueSpeech(r,next);
+  }
+  function disposeInline(r) {
+    const engine=r.inline;r.inline=null;
+    if(engine)Promise.resolve(r.inFlight).catch(()=>{}).then(()=>engine.dispose()).catch(()=>{});
+  }
+  async function fallbackSpeech(r) {
+    if(runAI!==r || r.fallback)return;
+    r.fallback=true;
+    releaseWorker(r);
+    noteAI('独立线程不可用，正在尝试兼容模式，可能影响播放流畅度…');
+    r.deadline=setTimeout(()=>failAI(r,'兼容模式启动超时，请检查 jsDelivr 连接'),90000);
+    try {
+      const engine=await inlineRecognizer(r.model,r.lang);
+      if(runAI!==r){await engine.dispose();return;}
+      r.inline=engine;
+      speechResult(r,{ready:true});
+    } catch(e) {
+      failAI(r,'兼容模式启动失败，模型已保留。请检查页面限制或运行库连接。'+String(e.message||e).slice(0,100));
+    }
+  }
+  function launchSpeech(r) {
+    try {
+      const worker=r.worker=makeSpeechWorker(r);
+      r.deadline=setTimeout(()=>failAI(r,'模型启动超时，请检查 jsDelivr 连接'),90000);
+      function problem(msg) {
+        if(runAI!==r || worker!==r.worker)return;
+        if(!r.processor)fallbackSpeech(r);
+        else failAI(r,msg);
+      }
+      worker.onerror=()=>problem('识别线程已停止，请重新启用');
+      worker.onmessage=({data})=>{
+        if(runAI!==r || worker!==r.worker)return;
+        if(data.error)problem('识别失败 · '+data.error);
+        else speechResult(r,data);
+      };
+      worker.postMessage({init:true,cache:cacheID(r.model),id:r.model.id,lang:r.lang});
+    } catch (_) {return fallbackSpeech(r);}
+  }
   function chatURL(raw) {
     try {
       const u=new URL(raw.trim());
@@ -1384,8 +1498,8 @@
     try {r.source?.disconnect(r.processor);} catch(_){}
     try {r.track?.stop();}catch(_){}
     if (r.ctx && r.ctx!==audioCtx) r.ctx.close().catch(()=>{});
-    r.worker?.terminate();
-    if (r.blob) URL.revokeObjectURL(r.blob);
+    releaseWorker(r);
+    disposeInline(r);
     ui.aiLine.textContent='';audioUI.words.textContent='';
     overlayEl.classList.remove('ai-subs');
     noteAI(msg);refreshAI();
@@ -1398,7 +1512,11 @@
     if(r!==runAI || !pcm) return;
     if (r.busy) {r.queue=pcm;return;}
     r.busy=true;
-    r.worker.postMessage({pcm,epoch:r.epoch},[pcm.buffer]);
+    if (r.inline) {
+      const epoch=r.epoch;
+      r.inFlight=r.inline.recognize(pcm);
+      r.inFlight.then(text=>speechResult(r,{text,epoch})).catch(()=>failAI(r,'兼容模式识别失败，请尝试 Tiny 模型'));
+    } else r.worker.postMessage({pcm,epoch:r.epoch},[pcm.buffer]);
   }
   function flushSpeech(r) {
     if (!r?.buffer || !r.samples || r.v.seeking) return;
@@ -1480,31 +1598,7 @@
       refreshAI();
       if(await inventoryAI(m)!==filesAI.length)throw Error('请先完整下载此模型');
       if(runAI!==r)return;
-      r.blob=URL.createObjectURL(new Blob(['('+speechWorker.toString()+')();'],{type:'text/javascript'}));
-      r.worker=new Worker(r.blob,{type:'module'});
-      r.deadline=setTimeout(()=>failAI(r,'模型启动超时，请检查 jsDelivr 连接'),90000);
-      r.worker.onerror=()=>failAI(r,'浏览器或页面禁止启动识别线程，建议改用已有字幕翻译');
-      r.worker.onmessage=({data})=>{
-        if(runAI!==r)return;
-        if(data.error){failAI(r,'识别失败 · '+data.error);return;}
-        if(data.ready) {
-          clearTimeout(r.deadline);
-          try {
-            r.buffer=new Float32Array(80000);
-            r.processor=r.ctx.createScriptProcessor(4096,1,1);
-            r.processor.onaudioprocess=e=>readSamples(r,e.inputBuffer);
-            r.source.connect(r.processor);
-            r.processor.connect(r.ctx.destination);
-            noteAI(m.title+' · 识别中 · '+(r.lang==='en'?'英语':'日语'));
-            showToast(aiMessage);refreshAI();
-          }catch(_){failAI(r,'当前浏览器不支持音频处理');}
-        } else {
-          r.busy=false;
-          if(data.epoch===r.epoch && data.text)sendLine(r,data.text);
-          const next=r.queue;r.queue=null;queueSpeech(r,next);
-        }
-      };
-      r.worker.postMessage({init:true,cache:cacheID(m),id:m.id,lang:r.lang});
+      await launchSpeech(r);
     } catch(e) {failAI(r,e.message||'无法读取当前音轨');}
   }
   function panelAI(c) {
@@ -1567,7 +1661,7 @@
         if(count && !jobAI)actions.appendChild(btn('删除',()=>removeAI(m)));
       }).catch(()=>{info.textContent=m.langs+' · '+m.size+' · 当前页面不支持缓存，请使用 HTTPS 并允许网站存储';});
     }
-    add(note('实验功能 · 请先播放，再点启用。模型按短句分段识别，会有延迟。无需麦克风。部分跨域、加密视频或限制工作线程的网站无法识别。'));
+    add(note('实验功能 · 请先播放，再点启用。模型按短句分段识别，会有延迟。无需麦克风。独立线程受限时自动尝试兼容模式，可能卡顿。跨域或加密媒体可能无法识别。'));
   }
 
   function buildStyles() {
