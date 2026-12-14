@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         随身播 2 · Android 增强播放器
 // @namespace    local.pocketplayer.android.v2
-// @version      2.1.0
-// @description  音频播放器、定时暂停、网页音视频接管与选源、触屏手势、续播、HLS 清晰度、下一集识别、下载与非 DRM 录制。基于用户提供的 Mobile Universal Video Player 1.5.2 修改。
+// @version      2.2.0
+// @description  音频播放器、定时暂停、网页音视频接管与选源、触屏手势、续播、字幕导入、音轨与 HLS 画质切换、下一集识别、下载与非 DRM 录制。基于用户提供的 Mobile Universal Video Player 1.5.2 修改。
 // @author       Gemini (原版) / ChatGPT (改版)
 // @updateURL    https://raw.githubusercontent.com/KIIOP/AIGPT/main/PocketPlayer/PocketPlayer-2.0.user.js
 // @downloadURL  https://raw.githubusercontent.com/KIIOP/AIGPT/main/PocketPlayer/PocketPlayer-2.0.user.js
@@ -845,6 +845,8 @@
       if (button) button.textContent = sign + config.seekStep + 's';
     }
     overlayEl.classList.toggle('listening',listening);
+    ui.btnTracks.textContent = listening ? '音轨' : '音画';
+    paintCaptions();
     ui.btnMusic.textContent = listening ? '画面' : '听音';
     ui.btnMusic.style.display = audioTrack ? 'none' : '';
     if (listening) {
@@ -930,6 +932,169 @@
     });
     seek.addEventListener('pointercancel',()=>{audioUI.dragging=false;syncMusic();});
     return {panel,cover,title,artist,state,play,rate,sound,seek,now,end,timer,loop};
+  }
+
+  // 每次加载片源单独记录轨道状态。归还网页媒体时恢复用户原来的选择。
+  let captions = null, captionTick = null, importId = 0, originalTracks = new Map();
+  function textChoices(v) {
+    return Array.from(v?.textTracks || []).filter(t => t.kind === 'subtitles' || t.kind === 'captions');
+  }
+  function rememberTrack(track, key) {
+    if (hijackedBackup && !originalTracks.has(track)) originalTracks.set(track,{key,value:track[key]});
+  }
+  function restoreTracks() {
+    importId++;
+    if (captionTick !== null) clearTimeout(captionTick);
+    captionTick = null;
+    captions = null;
+    ui.captionLine.textContent = '';
+    for (const [track,entry] of originalTracks) {
+      try {track[entry.key] = entry.value;} catch (_) {}
+    }
+    originalTracks.clear();
+  }
+  function parseCaptions(raw) {
+    const cues = [];
+    function seconds(str) {
+      const a = str.replace(',','.').split(':').map(Number);
+      return a.reduce((n,x)=>n*60+x,0);
+    }
+    for (const block of raw.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n').split(/\n[ \t]*\n+/)) {
+      const lines = block.trim().split('\n');
+      if (/^(NOTE|STYLE|REGION|WEBVTT)(\s|$)/.test(lines[0])) continue;
+      const k = lines[0].includes('-->') ? 0 : 1;
+      const m = /^(\d{1,3}:\d\d(?::\d\d)?[.,]\d{1,3})\s*-->\s*(\d{1,3}:\d\d(?::\d\d)?[.,]\d{1,3})(?:\s|$)/.exec((lines[k] || '').trim());
+      if (!m) continue;
+      const start = seconds(m[1]), end = seconds(m[2]);
+      const text = lines.slice(k+1).join('\n').replace(/<[^<>\n]{1,160}>/g,'').replace(/\{\\[^}]{1,120}\}/g,'')
+        .replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&nbsp;/g,' ').replace(/&amp;/g,'&').trim();
+      if (text && end>start) cues.push({start,end,text:text.slice(0,1600)});
+      if (cues.length>50000) throw Error('字幕条数过多');
+    }
+    if (!cues.length) throw Error('没有可用字幕，请选择 UTF-8 编码的 SRT 或 VTT 文件');
+    return cues.sort((a,b)=>a.start-b.start);
+  }
+  function paintCaptions() {
+    if (captionTick !== null) clearTimeout(captionTick);
+    captionTick = null;
+    const v = activeVideo, sub = captions;
+    if (!v || !sub?.on || listening) {ui.captionLine.textContent = '';return;}
+    const t = v.currentTime - sub.offset, cues = sub.cues;
+    let low = 0, high = cues.length;
+    while (low < high) {
+      const mid = (low+high)>>>1;
+      if (cues[mid].start <= t) low=mid+1; else high=mid;
+    }
+    const live = cues.slice(Math.max(0,low-16),low).filter(c=>c.end>t).slice(-3);
+    const text = live.map(c=>c.text).join('\n');
+    if (ui.captionLine.textContent !== text) ui.captionLine.textContent = text;
+    const next = Math.min(cues[low]?.start ?? Infinity,...live.map(c=>c.end));
+    if (!v.paused && !v.ended && Number.isFinite(next)) {
+      captionTick = setTimeout(paintCaptions,Math.max(35,Math.min(1500,1000*(next-t)/Math.max(v.playbackRate,0.1)+8)));
+    }
+  }
+  function selectSub(mode,track=null) {
+    const h = hlsInstance;
+    if (h?.subtitleTracks?.length) {
+      h.subtitleDisplay = mode === 'hls';
+      h.subtitleTrack = mode === 'hls' ? track : -1;
+    }
+    if (mode !== 'hls') {
+      for (const t of textChoices(activeVideo)) {
+        rememberTrack(t,'mode');
+        t.mode = t === track ? 'showing' : 'disabled';
+      }
+    }
+    if (captions) captions.on = mode === 'local';
+    paintCaptions();
+  }
+  async function importSub(file,owner) {
+    if (!file || serial !== owner || !activeVideo) return;
+    const request = ++importId;
+    try {
+      if (file.size > 5*1024*1024) throw Error('字幕文件不能超过 5 MB');
+      const data = await file.text();
+      if (request !== importId || serial !== owner) return;
+      if (data.includes('\uFFFD')) throw Error('请将字幕另存为 UTF-8 编码再导入');
+      const cues = parseCaptions(data);
+      captions = {name:file.name,cues,offset:0,on:true};
+      selectSub('local');
+      if (drawerOpenTab==='tracks') closeDrawer();
+      showToast('已载入 '+cues.length+' 条字幕');
+    } catch(e) {if (request===importId) showToast(e.message || '字幕读取失败',3200);}
+  }
+  function trackPanel(c) {
+    const v = activeVideo, h = hlsInstance, owner = serial;
+    const add = (tag,cls,text) => c.appendChild(el(tag,{className:cls,text}));
+    if (!v) { add('div','setting-sub','请先选择音频或视频。');return; }
+    function choice(label,selected,run,stay=false) {
+      return el('button',{className:'chip'+(selected?' active':''),text:label,'aria-pressed':String(!!selected),onClick:()=>{
+        if (serial!==owner || h!==hlsInstance) {openDrawer('tracks');return;}
+        try {run(); if (stay) openDrawer('tracks'); else closeDrawer();}
+        catch (_) {showToast('切换失败，请刷新轨道或换一个片源');}
+      }});
+    }
+    function group(name,items,hint) {
+      add('strong','track-head',name);
+      if (items.length) c.appendChild(el('div',{className:'track-grid'},items));
+      if (hint) add('div','track-note',hint);
+    }
+    function label(t,i) {
+      const fields = [t.label || t.name, t.lang || t.language].filter(Boolean);
+      return [...new Set(fields)].join(' · ') || '轨道 '+(i+1);
+    }
+    const audio = h?.audioTracks?.length ? h.audioTracks : Array.from(v.audioTracks || []);
+    const hAudio = !!h?.audioTracks?.length;
+    const tracks = audio.map((t,i)=>choice(label(t,i),hAudio?h.audioTrack===i:t.enabled,()=>{
+      if (hAudio) {
+        if (h.audioTracks[i] !== t) throw Error();
+        h.audioTrack=i;
+      } else {
+        for (const a of audio) rememberTrack(a,'enabled');
+        t.enabled=true;
+        for (const a of audio) if (a!==t) a.enabled=false;
+        if (!t.enabled) throw Error();
+      }
+    }));
+    if (!listening) {
+      const hs = h?.subtitleTracks || [], native = hs.length ? [] : textChoices(v);
+      const idx = hs.length && h.subtitleDisplay !== false ? h.subtitleTrack : -1;
+      const off = !captions?.on && !(idx>=0) && !native.some(t=>t.mode==='showing');
+      const buttons = [choice('关闭字幕',off,()=>selectSub('off'))];
+      hs.forEach((t,i)=>buttons.push(choice(label(t,i),!captions?.on && idx===i,()=>{
+        if (h.subtitleTracks[i]!==t) throw Error();
+        selectSub('hls',i);
+      })));
+      native.forEach((t,i)=>buttons.push(choice(label(t,i),t.mode==='showing',()=>selectSub('native',t))));
+      if (captions) buttons.push(choice(captions.name,captions.on,()=>selectSub('local')));
+      const input = el('input',{type:'file',accept:'.srt,.vtt,text/vtt,application/x-subrip',style:{display:'none'}});
+      input.addEventListener('change',()=>{const file=input.files?.[0];input.value='';importSub(file,owner);});
+      c.appendChild(input);
+      buttons.push(el('button',{className:'chip',text:'＋ 导入字幕',onClick:()=>input.click()}));
+      group('字幕',buttons,'支持 UTF-8 编码的 SRT / VTT 文件，仅在当前片源使用。');
+      if (captions?.on) {
+        const shift = d=>{captions.offset=d===0?0:Math.max(-60,Math.min(60,captions.offset+d));paintCaptions();};
+        group('字幕延迟 · '+captions.offset.toFixed(1)+' 秒',[
+          choice('提前 0.5 秒',false,()=>shift(-0.5),true),choice('重置',false,()=>shift(0),true),choice('延后 0.5 秒',false,()=>shift(0.5),true)
+        ]);
+      }
+    }
+    group('音轨',tracks,tracks.length?'':'当前只提供默认声音，或浏览器未开放音轨列表。');
+    if (!listening) {
+      const levels = h?.levels || [];
+      const cur = v.videoHeight ? v.videoHeight+'p' : '';
+      const options = levels.map((level,i)=>choice(qualityName(level,i),!h.autoLevelEnabled && h.currentLevel===i,()=>{
+        if (h.levels[i]!==level) throw Error();
+        h.currentLevel=i;
+      }));
+      if (levels.length) options.unshift(choice('自动',h.autoLevelEnabled,()=>{h.currentLevel=-1;}));
+      group('画质'+(cur?' · 当前 '+cur:''),options,levels.length>1?'':'没有其他可选画质。若网页提供多档 HLS 主清单，可在「片源」中打开它。');
+    }
+    c.appendChild(el('button',{className:'mini-btn',text:'刷新轨道列表',onClick:()=>openDrawer('tracks')}));
+  }
+  function qualityName(level,i) {
+    return (level.height ? level.height+'p' : '线路 '+(i+1)) +
+      (level.bitrate ? ' · '+(level.bitrate/1000000).toFixed(1)+' Mbps' : '');
   }
 
   function buildStyles() {
@@ -1546,6 +1711,18 @@
         #music-play {width:56px;height:56px}
       }
       @media(max-width:400px){.top-bar {gap:4px}.top-bar button{padding:0 7px}}
+      .track-head {font-size:15px;margin-top:4px}
+      .track-grid {display:flex;gap:8px;flex-wrap:wrap}
+      .track-grid .chip {min-width:76px;max-width:100%;overflow-wrap:anywhere;padding:9px 13px}
+      .track-note {font-size:13px;color:#b3c6ca;line-height:1.55}
+      .caption-line {position:absolute;z-index:8;bottom:max(6%,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);
+        white-space:pre-line;text-align:center;font:600 clamp(17px,3.1vw,31px)/1.4 system-ui,sans-serif;color:white;
+        background:#000a;border-radius:6px;text-shadow:0 1px 3px #000;padding:2px 9px;pointer-events:none;
+        width:max-content;max-width:92%;overflow-wrap:anywhere;max-height:46%;overflow:hidden}
+      .caption-line:empty,.listening .caption-line {display:none}
+      .overlay:not(.hud-hidden) .caption-line {bottom:min(37%,116px)}
+      @media(orientation:portrait) and (max-width:560px){.overlay:not(.hud-hidden) .caption-line {bottom:166px}}
+      @media(max-width:360px){.top-bar .title-wrap{display:none}.top-bar{justify-content:space-between}}
       .mini-btn.danger {
         background: rgba(239, 68, 68, 0.85);
         color: #fff;
@@ -1608,6 +1785,8 @@
     const titleText = el('div', { className: 'title-text', id: 'title-text', text: '增强播放器' });
     const subtitleText = el('div', { className: 'subtitle-text', id: 'subtitle-text', text: '就绪' });
     const btnSources = el('button', { className: 'icon-btn accent', id: 'btn-sources', text: '片源' });
+    const captionLine = el('div',{className:'caption-line'});
+    const btnTracks = el('button',{className:'icon-btn',id:'btn-tracks',text:'音画',title:'字幕、音轨与画质',onClick:()=>openDrawer('tracks')});
     const btnTools = el('button', { className: 'icon-btn', id: 'btn-tools', text: '工具' });
 
     audioUI = createMusic();
@@ -1617,7 +1796,7 @@
     const topBar = el('div', { className: 'top-bar' }, [
       btnClose,
       el('div', { className: 'title-wrap' }, [titleText, subtitleText]),
-      btnMusic, btnSources,
+      btnMusic, btnTracks, btnSources,
       btnTools,
     ]);
 
@@ -1662,7 +1841,7 @@
     stageEl = el('div', { className: 'stage', id: 'stage' }, [
       internalVideo,
       brightnessMask,
-      gestureLayer, audioUI.panel,
+      gestureLayer, audioUI.panel, captionLine,
       speedPill,
       centerHud,
       toast,
@@ -1677,7 +1856,7 @@
     shadow.appendChild(overlayEl);
 
     ui = {
-      fCount,
+      fCount, captionLine,
       brightnessMask,
       gestureLayer,
       speedPill,
@@ -1687,7 +1866,7 @@
       btnClose,
       titleText,
       subtitleText,
-      btnMusic, btnSources,
+      btnMusic, btnTracks, btnSources,
       btnTools,
       timeCur,
       timeDur,
@@ -1827,6 +2006,7 @@
     serial++;
     resetGestureStateFn();
     detachVideoEvents(activeVideo);
+    restoreTracks();
 
     if (hlsInstance) {
       try { hlsInstance.destroy(); } catch (_) {}
@@ -2201,8 +2381,7 @@
     }, Math.abs(zoom-n)<0.01)));
     const h = hlsInstance;
     if (h && h.levels?.length > 1) {
-      const levels = h.levels.map((level,id) => ({id, label: (level.height ? level.height+'p' : '线路 '+(id+1)) +
-        (level.bitrate ? ' · '+(level.bitrate/1000000).toFixed(1)+'M' : '') }));
+      const levels = h.levels.map((level,id) => ({id,label:qualityName(level,id)}));
       levels.unshift({id:-1,label:'自动'});
       row('HLS 清晰度',levels.map(({id,label}) => action(label,() => {
         if (hlsInstance !== h) return;
@@ -2256,7 +2435,8 @@
         if (serial !== token || h !== hlsInstance) return;
         internalVideo.playbackRate = normalRate;
         playCurrent(token);
-        if (h.levels?.length > 1) showToast('可在「工具」中切换清晰度');
+        if (drawerOpenTab === 'tracks') openDrawer('tracks');
+        if (h.levels?.length > 1) showToast('点「音画」切换画质和轨道');
       });
       h.on(Hls.Events.ERROR,(_,data) => {
         if (serial !== token || h !== hlsInstance || !data?.fatal) return;
@@ -2272,7 +2452,10 @@
   }
 
   const videoHandlers = {
-    timeupdate: () => { updateProgressUI(); saveProgress(); },
+    seeked: paintCaptions,
+    seeking: paintCaptions,
+    playing: paintCaptions,
+    timeupdate: () => { paintCaptions(); updateProgressUI(); saveProgress(); },
     volumechange: syncSound,
     encrypted: () => {
       if (mseState.active) stopMseRecording(false);
@@ -2293,9 +2476,9 @@
     },
     progress: () => updateBufferedUI(),
     play: () => { syncMusic(); ui.btnPlay.textContent = '⏸'; scheduleHudHide(); },
-    pause: () => { syncMusic(); saveProgress(true); ui.btnPlay.textContent = '▶'; if (!screenLocked) showHud(false); },
+    pause: () => { paintCaptions(); syncMusic(); saveProgress(true); ui.btnPlay.textContent = '▶'; if (!screenLocked) showHud(false); },
     ratechange: () => {
-      syncMusic();
+      paintCaptions(); syncMusic();
       if (activeVideo) ui.btnRate.textContent = `${Number(activeVideo.playbackRate.toFixed(2))}x`;
     },
     loadedmetadata: () => {
@@ -3898,7 +4081,10 @@
         el('button', { className: 'mini-btn', text: '关闭', onClick: closeDrawer }),
       ]);
 
-    if (tab === 'sleep') {
+    if (tab === 'tracks') {
+      c.appendChild(makeHeader(listening?'音轨选择':'字幕、音轨与画质'));
+      trackPanel(c);
+    } else if (tab === 'sleep') {
       c.appendChild(makeHeader('定时暂停'));
       c.appendChild(el('div',{className:'chip-grid'},[10,15,20,30,45,60,90,0].map(n =>
         el('button',{className:'chip',text:n?n+' 分钟':'关闭',onClick:()=>{
@@ -4092,6 +4278,7 @@
       c.appendChild(list);
     } else if (tab === 'tools') {
       c.appendChild(makeHeader('高级工具与设置'));
+      c.appendChild(el('button',{className:'mini-btn primary',text:listening?'选择音轨':'字幕、音轨与画质',onClick:()=>openDrawer('tracks')}));
       extraSettings(c);
 
       c.appendChild(
